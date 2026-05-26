@@ -13,6 +13,7 @@ sys.path = [p for p in sys.path if p not in {"", "."}]
 
 import json
 import signal
+import threading
 import time
 import traceback
 
@@ -187,34 +188,23 @@ def _log_exit(reason: str) -> None:
 def main():
     _install_sidecar_publisher()
 
-    # MCP tool discovery — inline is safe here: TUI entry is a plain
-    # sync loop with no asyncio event loop to block.  Previously ran as
-    # a model_tools.py module-level side effect; moved to explicit
-    # startup calls to avoid freezing the gateway's loop on lazy import
-    # (#16856).
+    # MCP tool discovery — run in a background daemon thread so the TUI
+    # becomes interactive immediately.  Previously this blocked
+    # ``gateway.ready`` for 2-5 s while remote MCP servers connected
+    # (lazy HTTP timeouts, slow stdio startup, etc.).
     #
-    # Cold-start guard: importing ``tools.mcp_tool`` transitively pulls the
-    # full MCP SDK (mcp, pydantic, httpx, jsonschema, starlette parsers —
-    # ~200ms on macOS), which runs on the TUI's critical path before
-    # ``gateway.ready`` can be emitted.  The overwhelming majority of users
-    # have no ``mcp_servers`` configured, in which case every byte of that
-    # import is wasted.  Check the config first (cheap — it's already been
-    # loaded once by ``_config_mtime`` elsewhere) and only pay the import
-    # cost when there's actually MCP work to do.
+    # Cold-start guard: check config first (cheap — already cached) and
+    # only spawn the thread when there's actually MCP work to do.
     try:
         from hermes_cli.config import read_raw_config
         _mcp_servers = (read_raw_config() or {}).get("mcp_servers")
         _has_mcp_servers = isinstance(_mcp_servers, dict) and len(_mcp_servers) > 0
     except Exception:
-        # Be conservative: if we can't decide, fall back to the old
-        # behaviour and let the discovery path handle its own errors.
         _has_mcp_servers = True
     if _has_mcp_servers:
-        try:
-            from tools.mcp_tool import discover_mcp_tools
-            discover_mcp_tools()
-        except Exception:
-            pass
+        from tools.mcp_tool import discover_mcp_tools_background
+
+        discover_mcp_tools_background()
 
     if not write_json({
         "jsonrpc": "2.0",

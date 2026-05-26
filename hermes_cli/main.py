@@ -1352,6 +1352,15 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
             node = _node_bin("node")
             return [node, "--expose-gc", str(bundled)], bundled.parent
 
+        # 1c. Git checkout with a fresh prebuilt dist — skip npm/rebuild
+        # checks and run the bundle directly.  Cuts TUI cold-start from
+        # ~360 ms to ~50 ms for the common case where the user hasn't
+        # edited TUI source since the last build.
+        entry = tui_dir / "dist" / "entry.js"
+        if entry.is_file() and not _tui_need_rebuild(tui_dir):
+            node = _node_bin("node")
+            return [node, "--expose-gc", str(entry)], tui_dir
+
     # 2. Normal flow: npm install if needed, always esbuild, then node dist/entry.js.
     #    --dev flow: npm install if needed, then tsx src/entry.tsx.
     did_install = False
@@ -10882,13 +10891,15 @@ def _prepare_agent_startup(args) -> None:
             exc_info=True,
         )
     try:
-        # MCP tool discovery — no event loop running in CLI/TUI startup,
-        # so inline is safe.  Moved here from model_tools.py module scope
-        # to avoid freezing the gateway's event loop on its first message
-        # via the same lazy import path (#16856).
-        from tools.mcp_tool import discover_mcp_tools
+        # MCP tool discovery — fire-and-forget in a background daemon
+        # thread so the CLI/TUI becomes interactive immediately.
+        # Previously this blocked startup for 2-5 s while remote MCP
+        # servers connected (lazy HTTP timeouts, slow stdio startup, etc.).
+        # Moved here from model_tools.py module scope to avoid freezing
+        # the gateway's event loop on its first message (#16856).
+        from tools.mcp_tool import discover_mcp_tools_background
 
-        discover_mcp_tools()
+        discover_mcp_tools_background()
     except Exception:
         logger.debug(
             "MCP tool discovery failed at CLI startup",
@@ -13921,7 +13932,13 @@ Examples:
     # so introspection/management commands (hermes hooks list, cron
     # list, gateway status, mcp add, ...) don't pay discovery cost or
     # trigger consent prompts for hooks the user is still inspecting.
-    _prepare_agent_startup(args)
+    #
+    # Skip for TUI: the TUI runs its own gateway subprocess with
+    # independent plugin/MCP discovery, so doing it here just delays
+    # the splash screen by ~400 ms for no benefit.
+    _use_tui = getattr(args, "tui", False) or os.environ.get("HERMES_TUI") == "1"
+    if not _use_tui:
+        _prepare_agent_startup(args)
 
     # Handle top-level --oneshot / -z: single-shot mode, stdout = final
     # response only, nothing else. Bypasses cli.py entirely.

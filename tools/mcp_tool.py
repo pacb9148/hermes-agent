@@ -3339,6 +3339,27 @@ def discover_mcp_tools() -> List[str]:
     return tool_names
 
 
+def discover_mcp_tools_background() -> threading.Thread:
+    """Start MCP tool discovery in a background daemon thread.
+
+    Returns the Thread object so callers can optionally join() it during
+    shutdown, but in most cases the daemon thread is left to complete
+    on its own.  This is the **non-blocking** variant of
+    :func:`discover_mcp_tools` -- use it during startup so the gateway
+    / CLI / ACP process becomes interactive immediately while MCP
+    servers connect in the background.
+
+    Idempotent: already-connected servers are skipped inside
+    ``discover_mcp_tools()``.
+
+    Returns:
+        The daemon Thread that is running discovery.
+    """
+    t = threading.Thread(target=discover_mcp_tools, daemon=True, name="mcp-discovery")
+    t.start()
+    return t
+
+
 def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
     """Check if an MCP tool belongs to a server that supports parallel tool calls.
 

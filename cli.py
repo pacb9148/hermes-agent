@@ -886,9 +886,9 @@ def _prepare_deferred_agent_startup() -> None:
             exc_info=True,
         )
     try:
-        from tools.mcp_tool import discover_mcp_tools
+        from tools.mcp_tool import discover_mcp_tools_background
 
-        discover_mcp_tools()
+        discover_mcp_tools_background()
     except Exception:
         logger.debug(
             "MCP tool discovery failed at deferred CLI startup",
