@@ -2087,11 +2087,19 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
+    from hermes_cli.config import load_config
+
+    kanban_cfg = (load_config().get("kanban") or {})
+    max_workers = kb.get_max_workers(
+        kanban_cfg,
+        override=getattr(args, "max", None),
+    )
+
     with kb.connect_closing() as conn:
         res = kb.dispatch_once(
             conn,
             dry_run=args.dry_run,
-            max_spawn=args.max,
+            max_workers=max_workers,
             failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
         )
     if getattr(args, "json", False):
@@ -2265,7 +2273,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     try:
         kb.run_daemon(
             interval=args.interval,
-            max_spawn=args.max,
+            max_workers=args.max,
             failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
             on_tick=_on_tick,
         )

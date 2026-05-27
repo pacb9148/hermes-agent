@@ -173,6 +173,43 @@ def test_run_slash_dispatch_dry_run_counts(kanban_home):
     assert "Spawned:" in out
 
 
+def test_cmd_dispatch_max_falls_back_to_collapsed_config(monkeypatch):
+    calls = {}
+
+    class DummyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    class Result:
+        reclaimed = 0
+        crashed = []
+        timed_out = []
+        stale = []
+        auto_blocked = []
+        promoted = 0
+        spawned = []
+        skipped_unassigned = []
+        skipped_nonspawnable = []
+
+    def fake_dispatch_once(conn, **kwargs):
+        calls.update(kwargs)
+        return Result()
+
+    from hermes_cli import config as config_mod
+
+    monkeypatch.setattr(config_mod, "load_config", lambda: {"kanban": {"max_spawn": 5, "max_in_progress": 3}})
+    monkeypatch.setattr(kb, "connect", lambda: DummyConn())
+    monkeypatch.setattr(kb, "dispatch_once", fake_dispatch_once)
+
+    args = argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=True)
+
+    assert kc._cmd_dispatch(args) == 0
+    assert calls["max_workers"] == 3
+
+
 def test_run_slash_context_output_format(kanban_home):
     out = kc.run_slash("create 'tech spec' --assignee alice --body 'write an RFC'")
     import re
