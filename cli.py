@@ -843,6 +843,12 @@ def set_approval_callback(*args, **kwargs):
     return _set_approval_callback(*args, **kwargs)
 
 
+def set_computer_use_approval_callback(*args, **kwargs):
+    from tools.computer_use.tool import set_approval_callback as _set_computer_use_approval_callback
+
+    return _set_computer_use_approval_callback(*args, **kwargs)
+
+
 def set_secret_capture_callback(*args, **kwargs):
     from tools.skills_tool import set_secret_capture_callback as _set_secret_capture_callback
 
@@ -8814,6 +8820,7 @@ class HermesCLI:
         def run_background():
             set_sudo_password_callback(self._sudo_password_callback)
             set_approval_callback(self._approval_callback)
+            set_computer_use_approval_callback(self._computer_use_approval_callback)
             try:
                 set_secret_capture_callback(self._secret_capture_callback)
             except Exception:
@@ -8920,6 +8927,7 @@ class HermesCLI:
                 try:
                     set_sudo_password_callback(None)
                     set_approval_callback(None)
+                    set_computer_use_approval_callback(None)
                     set_secret_capture_callback(None)
                 except Exception:
                     pass
@@ -11752,6 +11760,7 @@ class HermesCLI:
                 # by acp_adapter/server.py for ACP sessions.
                 set_sudo_password_callback(self._sudo_password_callback)
                 set_approval_callback(self._approval_callback)
+                set_computer_use_approval_callback(self._computer_use_approval_callback)
                 try:
                     set_secret_capture_callback(self._secret_capture_callback)
                 except Exception:
@@ -11794,6 +11803,7 @@ class HermesCLI:
                     try:
                         set_sudo_password_callback(None)
                         set_approval_callback(None)
+                        set_computer_use_approval_callback(None)
                         set_secret_capture_callback(None)
                     except Exception:
                         pass
