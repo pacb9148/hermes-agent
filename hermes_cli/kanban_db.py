@@ -5337,8 +5337,7 @@ def dispatch_once(
     spawn_fn=None,
     ttl_seconds: Optional[int] = None,
     dry_run: bool = False,
-    max_spawn: Optional[int] = None,
-    max_in_progress: Optional[int] = None,
+    max_workers: Optional[int] = None,
     failure_limit: int = DEFAULT_SPAWN_FAILURE_LIMIT,
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
@@ -5359,9 +5358,9 @@ def dispatch_once(
     failures the task is auto-blocked with the last error as its reason —
     prevents the dispatcher from thrashing forever on an unfixable task.
 
-    ``max_spawn`` is a **live concurrency cap**, not a per-tick spawn budget:
+    ``max_workers`` is a **live concurrency cap**, not a per-tick spawn budget:
     it counts tasks already in ``status='running'`` plus this tick's spawns
-    against the limit. So ``max_spawn=4`` means "at most 4 workers running
+    against the limit. So ``max_workers=4`` means "at most 4 workers running
     at any time across the whole board" — matching the gateway's stated
     intent ("limit concurrent kanban tasks"). With a per-tick interpretation
     a 60-second tick interval could grow concurrency by N every minute on a
@@ -5400,7 +5399,7 @@ def dispatch_once(
     # they sit in status='running' until the worker calls
     # kanban_complete/kanban_block (or the dispatcher TTL-reclaims them).
     running_count = 0
-    if max_spawn is not None:
+    if max_workers is not None:
         running_count = int(
             conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
@@ -5412,23 +5411,9 @@ def dispatch_once(
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
-    # Honour kanban.max_in_progress: if the board already has enough running
-    # tasks, skip spawning this tick so slow workers (local LLMs,
-    # resource-constrained hosts) can finish what they have before more tasks
-    # pile up and time out.
-    if max_in_progress is not None and ready_rows:
-        in_progress = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-        ).fetchone()[0]
-        if in_progress >= max_in_progress:
-            return result
-        # Only spawn enough to reach the cap, respecting max_spawn too.
-        remaining = max_in_progress - in_progress
-        if max_spawn is None or max_spawn > remaining:
-            max_spawn = remaining
     spawned = 0
     for row in ready_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if max_workers is not None and running_count + spawned >= max_workers:
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
@@ -5536,7 +5521,7 @@ def dispatch_once(
     # or rejects (→ back to running for the worker to fix).
     #
     # Same concurrency model as ready dispatch: review spawns count
-    # against max_spawn alongside ready tasks, so the total number of
+    # against max_workers alongside ready tasks, so the total number of
     # running workers stays bounded.
     review_rows = conn.execute(
         "SELECT id, assignee FROM tasks "
@@ -5544,7 +5529,7 @@ def dispatch_once(
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
     for row in review_rows:
-        if max_spawn is not None and running_count + spawned >= max_spawn:
+        if max_workers is not None and running_count + spawned >= max_workers:
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
@@ -5612,6 +5597,47 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
+
+
+def _optional_positive_int(value: Any, *, minimum: int = 1) -> Optional[int]:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= minimum else None
+
+
+def _get_config_optional_positive_int(kanban_cfg, name: str) -> Optional[int]:
+    raw = (kanban_cfg or {}).get(name)
+    if raw is None:
+        return None
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        _log.warning("kanban dispatcher: invalid kanban.%s=%r; ignoring", name, raw)
+        return None
+    if parsed >= 1:
+        return parsed
+    else:
+        _log.warning(
+            "kanban dispatcher: kanban.%s=%r is below 1; ignoring",
+            name,
+            raw,
+        )
+    return None
+
+
+def get_max_workers(kanban_cfg, *, override: Any = None) -> Optional[int]:
+    if override is not None:
+        override_cap = _optional_positive_int(override)
+        if override_cap is not None:
+            return override_cap
+
+    cfg = kanban_cfg or {}
+    max_spawn = _optional_positive_int(cfg.get("max_spawn"))
+    max_in_progress = _optional_positive_int(cfg.get("max_in_progress"))
+    caps = [cap for cap in (max_spawn, max_in_progress) if cap is not None]
+    return min(caps) if caps else None
 
 
 def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, int]:
@@ -6043,7 +6069,7 @@ def _default_spawn(
 def run_daemon(
     *,
     interval: float = 60.0,
-    max_spawn: Optional[int] = None,
+    max_workers: Optional[int] = None,
     failure_limit: int = DEFAULT_SPAWN_FAILURE_LIMIT,
     stop_event=None,
     on_tick=None,
@@ -6080,7 +6106,7 @@ def run_daemon(
             with contextlib.closing(connect()) as conn:
                 res = dispatch_once(
                     conn,
-                    max_spawn=max_spawn,
+                    max_workers=max_workers,
                     failure_limit=failure_limit,
                 )
             if on_tick is not None:

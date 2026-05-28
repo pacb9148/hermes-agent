@@ -1214,13 +1214,13 @@ def test_dispatch_spawn_failure_releases_claim(kanban_home, all_assignees_spawna
         assert kb.get_task(conn, t).claim_lock is None
 
 
-def test_dispatch_max_spawn_counts_existing_running_tasks(
+def test_dispatch_max_workers_counts_existing_running_tasks(
     kanban_home, all_assignees_spawnable
 ):
-    """max_spawn is a live concurrency cap, not a per-tick spawn cap.
+    """max_workers is a live concurrency cap, not a per-tick spawn cap.
 
     Without counting tasks already in ``running``, every dispatcher tick can
-    launch up to ``max_spawn`` more workers while previous workers are still
+    launch up to ``max_workers`` more workers while previous workers are still
     alive. Long-running boards then accumulate unbounded worker subprocesses.
     """
     spawns = []
@@ -1235,7 +1235,7 @@ def test_dispatch_max_spawn_counts_existing_running_tasks(
         kb.claim_task(conn, running_a)
         kb.claim_task(conn, running_b)
 
-        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=2)
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=2)
 
         assert res.spawned == []
         assert spawns == []
@@ -1257,7 +1257,7 @@ def test_dispatch_max_spawn_fills_remaining_capacity(
         ready_b = kb.create_task(conn, title="ready-b", assignee="carol")
         kb.claim_task(conn, running)
 
-        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=2)
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=2)
 
         assert len(res.spawned) == 1
         assert spawns == [ready_a]
@@ -2780,12 +2780,12 @@ def test_create_task_with_explicit_workspace_ignores_board_default(kanban_home):
 
 
 # ---------------------------------------------------------------------------
-# dispatch_once — max_in_progress
+# dispatch_once — max_workers
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_max_in_progress_skips_when_at_limit(kanban_home, all_assignees_spawnable):
-    """When max_in_progress=N and N tasks are already running, spawn nothing."""
+def test_dispatch_max_workers_skips_when_at_limit(kanban_home, all_assignees_spawnable):
+    """When max_workers=N and N tasks are already running, spawn nothing."""
     spawns = []
 
     def fake_spawn(task, workspace):
@@ -2800,13 +2800,13 @@ def test_dispatch_max_in_progress_skips_when_at_limit(kanban_home, all_assignees
         # Two more ready to spawn — but cap is 2 so none should fire.
         kb.create_task(conn, title="c", assignee="bob")
         kb.create_task(conn, title="d", assignee="alice")
-        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=2)
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=2)
 
     assert len(spawns) == 0, f"expected 0 spawns, got {len(spawns)}"
 
 
-def test_dispatch_max_in_progress_spawns_up_to_cap(kanban_home, all_assignees_spawnable):
-    """When max_in_progress=3 and only 1 is running, spawn up to 2 more."""
+def test_dispatch_max_workers_spawns_up_to_cap(kanban_home, all_assignees_spawnable):
+    """When max_workers=3 and only 1 is running, spawn up to 2 more."""
     spawns = []
 
     def fake_spawn(task, workspace):
@@ -2820,12 +2820,12 @@ def test_dispatch_max_in_progress_spawns_up_to_cap(kanban_home, all_assignees_sp
         kb.create_task(conn, title="b", assignee="bob")
         kb.create_task(conn, title="c", assignee="bob")
         kb.create_task(conn, title="d", assignee="bob")
-        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=3)
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=3)
 
     assert len(spawns) == 2, f"expected 2 spawns (cap 3 - 1 running), got {len(spawns)}"
 
 
-def test_dispatch_max_in_progress_none_is_unlimited(kanban_home, all_assignees_spawnable):
+def test_dispatch_max_workers_none_is_unlimited(kanban_home, all_assignees_spawnable):
     """Default None means no limit — all ready tasks are spawned."""
     spawns = []
 
@@ -2835,9 +2835,23 @@ def test_dispatch_max_in_progress_none_is_unlimited(kanban_home, all_assignees_s
     with kb.connect() as conn:
         for title in ["a", "b", "c", "d"]:
             kb.create_task(conn, title=title, assignee="alice")
-        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=None)
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=None)
 
     assert len(spawns) == 4, f"expected 4 spawns (unlimited), got {len(spawns)}"
+
+
+def test_get_max_workers_prefers_smallest_config_alias():
+    assert kb.get_max_workers({"max_spawn": 5, "max_in_progress": 3}) == 3
+
+
+def test_get_max_workers_uses_single_alias_when_only_one_set():
+    assert kb.get_max_workers({"max_spawn": 4}) == 4
+    assert kb.get_max_workers({"max_in_progress": 2}) == 2
+
+
+def test_get_max_workers_override_is_silent_and_prefers_valid_override():
+    assert kb.get_max_workers({"max_spawn": 5, "max_in_progress": 3}, override=7) == 7
+    assert kb.get_max_workers({"max_spawn": 5}, override="oops") == 5
 
 # Review column dispatch
 # ---------------------------------------------------------------------------
@@ -2932,12 +2946,12 @@ def test_dispatch_review_counts_toward_max_spawn(
         return 42
 
     with kb.connect() as conn:
-        # Create 2 ready tasks + 1 review task, max_spawn=2
+        # Create 2 ready tasks + 1 review task, max_workers=2
         t1 = kb.create_task(conn, title="ready 1", assignee="alice")
         t2 = kb.create_task(conn, title="ready 2", assignee="bob")
         t3 = kb.create_task(conn, title="review", assignee="alice")
         _set_task_status(conn, t3, "review")
-        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=2)
+        res = kb.dispatch_once(conn, spawn_fn=fake_spawn, max_workers=2)
     # Only 2 should spawn (ready tasks get priority in the loop)
     assert len(res.spawned) == 2
     assert len(spawns) == 2

@@ -1722,7 +1722,7 @@ def dispatch(
     conn = _conn(board=board)
     try:
         result = kanban_db.dispatch_once(
-            conn, dry_run=dry_run, max_spawn=max_n, board=board,
+            conn, dry_run=dry_run, max_workers=max_n, board=board,
         )
         # DispatchResult is a dataclass.
         try:
