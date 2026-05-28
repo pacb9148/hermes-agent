@@ -201,7 +201,7 @@ def test_cmd_dispatch_max_falls_back_to_collapsed_config(monkeypatch):
     from hermes_cli import config as config_mod
 
     monkeypatch.setattr(config_mod, "load_config", lambda: {"kanban": {"max_spawn": 5, "max_in_progress": 3}})
-    monkeypatch.setattr(kb, "connect", lambda: DummyConn())
+    monkeypatch.setattr(kb, "connect_closing", lambda *args, **kwargs: DummyConn())
     monkeypatch.setattr(kb, "dispatch_once", fake_dispatch_once)
 
     args = argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=True)
