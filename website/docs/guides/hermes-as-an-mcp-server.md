@@ -56,13 +56,13 @@ If Hermes is installed in a virtual environment or custom location, use the abso
 
 ## Package registry metadata
 
-This repository includes `server.json` for MCP registry discovery. The package is published on PyPI as `hermes-agent`, and the metadata pins the fixed `mcp serve` package arguments so clients launch the server instead of plain Hermes chat. The intended runtime command is:
+This repository includes `server.json` for MCP registry discovery. The package is published on PyPI as `hermes-agent`, and the metadata includes the MCP extra plus fixed `mcp serve` package arguments so clients launch the server instead of plain Hermes chat. The intended runtime command is:
 
 ```bash
 hermes mcp serve
 ```
 
-The MCP Registry validates PyPI packages by their base project name, so `server.json` uses `"identifier": "hermes-agent"`. If you install Hermes from PyPI yourself, include the MCP extra before configuring a client:
+If you install Hermes from PyPI yourself, include the MCP extra before configuring a client:
 
 ```bash
 pip install "hermes-agent[mcp]"

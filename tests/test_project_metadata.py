@@ -35,6 +35,36 @@ def test_mcp_registry_name_is_lowercase_and_matches_readme_marker():
     assert re.search(r"<!--\s*mcp-name:\s*io\.github\.nousresearch/hermes-agent\s*-->", readme)
 
 
+def test_mcp_registry_manifest_matches_package_metadata():
+    """Registry installs should launch Hermes MCP server with the needed extra."""
+    root = Path(__file__).resolve().parents[1]
+    server_json = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    with (root / "pyproject.toml").open("rb") as handle:
+        project = tomllib.load(handle)["project"]
+
+    package = server_json["packages"][0]
+
+    assert server_json["version"] == project["version"]
+    assert package["identifier"] == f"{project['name']}[mcp]"
+    assert package["version"] == project["version"]
+    assert package["runtimeHint"] == "uvx"
+    assert package["transport"] == {"type": "stdio"}
+    assert package["packageArguments"] == [
+        {"type": "positional", "value": "mcp"},
+        {"type": "positional", "value": "serve"},
+    ]
+
+
+def test_pypi_distribution_name_cli_alias_dispatches_main_hermes_cli():
+    """Registry launchers may infer `hermes-agent` from the PyPI package name."""
+    root = Path(__file__).resolve().parents[1]
+    with (root / "pyproject.toml").open("rb") as handle:
+        scripts = tomllib.load(handle)["project"]["scripts"]
+
+    assert scripts["hermes"] == "hermes_cli.main:main"
+    assert scripts["hermes-agent"] == scripts["hermes"]
+
+
 def test_matrix_extra_not_in_all():
     """The [matrix] extra pulls `mautrix[encryption]` -> `python-olm`,
     which has Linux-only wheels and no native build path on Windows or
