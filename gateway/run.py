@@ -8514,7 +8514,11 @@ class GatewayRunner:
             if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
                 session_entry.session_id = agent_result["session_id"]
 
-            # Prepend reasoning/thinking if display is enabled (per-platform)
+            # Prepend reasoning/thinking if display is enabled (per-platform), or
+            # defer it into a Discord thread when explicitly requested.
+            _reasoning_block = ""
+            _reasoning_to_thread_effective = False
+            _reasoning_thread_anchor_message_id = None
             try:
                 from gateway.display_config import resolve_display_setting as _rds
                 _show_reasoning_effective = _rds(
@@ -8523,19 +8527,40 @@ class GatewayRunner:
                     "show_reasoning",
                     getattr(self, "_show_reasoning", False),
                 )
+                _reasoning_to_thread_effective = _rds(
+                    _load_gateway_config(),
+                    _platform_config_key(source.platform),
+                    "reasoning_to_thread",
+                    False,
+                )
             except Exception:
                 _show_reasoning_effective = getattr(self, "_show_reasoning", False)
+                _reasoning_to_thread_effective = False
             if _show_reasoning_effective and response:
                 last_reasoning = agent_result.get("last_reasoning")
                 if last_reasoning:
-                    # Collapse long reasoning to keep messages readable
-                    lines = last_reasoning.strip().splitlines()
-                    if len(lines) > 15:
-                        display_reasoning = "\n".join(lines[:15])
-                        display_reasoning += f"\n_... ({len(lines) - 15} more lines)_"
-                    else:
-                        display_reasoning = last_reasoning.strip()
-                    response = f"💭 **Reasoning:**\n```\n{display_reasoning}\n```\n\n{response}"
+                    _reasoning_block = self._format_reasoning_block(last_reasoning)
+                    if (
+                        _reasoning_block
+                        and _reasoning_to_thread_effective
+                        and source.platform == Platform.DISCORD
+                    ):
+                        if agent_result.get("already_sent") and not getattr(source, "thread_id", None):
+                            try:
+                                _reasoning_adapter = self.adapters.get(source.platform)
+                                _reasoning_target_id = str(source.chat_id or "")
+                                if _reasoning_adapter is not None and _reasoning_target_id:
+                                    _reasoning_thread_anchor_message_id = str(
+                                        getattr(
+                                            _reasoning_adapter,
+                                            "_last_self_message_id",
+                                            {},
+                                        ).get(_reasoning_target_id, "") or ""
+                                    ) or None
+                            except Exception:
+                                _reasoning_thread_anchor_message_id = None
+                    elif _reasoning_block:
+                        response = f"{_reasoning_block}\n\n{response}"
 
             # Runtime-metadata footer — only on the FINAL message of the turn.
             # Off by default (display.runtime_footer.enabled=false).  When
@@ -8557,6 +8582,19 @@ class GatewayRunner:
                 _footer_line = ""
             if _footer_line and response and not agent_result.get("already_sent"):
                 response = f"{response}\n\n{_footer_line}"
+
+            if (
+                _reasoning_block
+                and _reasoning_to_thread_effective
+                and source.platform == Platform.DISCORD
+            ):
+                await self._defer_reasoning_delivery_after_response(
+                    source=source,
+                    reasoning_block=_reasoning_block,
+                    session_key=session_key,
+                    run_generation=run_generation,
+                    anchor_message_id=_reasoning_thread_anchor_message_id,
+                )
 
             # Emit agent:end hook
             await self.hooks.emit("agent:end", {
@@ -10602,6 +10640,126 @@ class GatewayRunner:
                 return
             except Exception as exc:
                 logger.debug("goal continuation: post-delivery callback registration failed: %s", exc)
+
+        await _deliver()
+
+    @staticmethod
+    def _format_reasoning_block(reasoning: str) -> str:
+        """Render reasoning in the existing fenced-block format with truncation."""
+        text = str(reasoning or "").strip()
+        if not text:
+            return ""
+        lines = text.splitlines()
+        if len(lines) > 15:
+            display_reasoning = "\n".join(lines[:15])
+            display_reasoning += f"\n_... ({len(lines) - 15} more lines)_"
+        else:
+            display_reasoning = text
+        return f"💭 **Reasoning:**\n```\n{display_reasoning}\n```"
+
+    async def _send_reasoning_to_discord_thread(
+        self,
+        source: Any,
+        reasoning_block: str,
+        *,
+        anchor_message_id: str | None = None,
+    ) -> None:
+        """Deliver reasoning in a Discord thread, creating one from the final reply when needed."""
+        adapter = self.adapters.get(source.platform)
+        if not adapter or not reasoning_block:
+            return
+
+        metadata = None
+        thread_id = str(getattr(source, "thread_id", "") or "").strip()
+        if thread_id:
+            metadata = {"thread_id": thread_id}
+        else:
+            resolved_thread_id = ""
+            anchor_id = str(anchor_message_id or "").strip()
+            if not anchor_id:
+                try:
+                    anchor_id = str(
+                        getattr(adapter, "_last_self_message_id", {}).get(str(source.chat_id), "") or ""
+                    ).strip()
+                except Exception:
+                    anchor_id = ""
+
+            if anchor_id:
+                try:
+                    client = getattr(adapter, "_client", None)
+                    channel = None
+                    if client is not None:
+                        try:
+                            channel = client.get_channel(int(source.chat_id))
+                        except Exception:
+                            channel = None
+                        if channel is None and hasattr(client, "fetch_channel"):
+                            channel = await client.fetch_channel(int(source.chat_id))
+                    if channel is not None and hasattr(channel, "fetch_message"):
+                        anchor_message = await channel.fetch_message(int(anchor_id))
+                        created_thread = await anchor_message.create_thread(
+                            name="AI thoughts",
+                            auto_archive_duration=1440,
+                            reason="Hermes reasoning output",
+                        )
+                        resolved_thread_id = str(getattr(created_thread, "id", "") or "")
+                except Exception as exc:
+                    logger.debug("reasoning thread: create-from-reply failed: %s", exc, exc_info=True)
+
+            if not resolved_thread_id and hasattr(adapter, "create_handoff_thread"):
+                try:
+                    created_thread_id = await adapter.create_handoff_thread(
+                        str(source.chat_id),
+                        "AI thoughts",
+                    )
+                    resolved_thread_id = str(created_thread_id or "")
+                except Exception as exc:
+                    logger.debug("reasoning thread: handoff-thread fallback failed: %s", exc, exc_info=True)
+
+            if resolved_thread_id:
+                metadata = {"thread_id": resolved_thread_id}
+
+        result = await adapter.send(source.chat_id, reasoning_block, metadata=metadata)
+        if result is not None and not getattr(result, "success", True):
+            logger.warning(
+                "reasoning thread: send failed: %s",
+                getattr(result, "error", "unknown error"),
+            )
+
+    async def _defer_reasoning_delivery_after_response(
+        self,
+        *,
+        source: Any,
+        reasoning_block: str,
+        session_key: str | None,
+        run_generation: int | None,
+        anchor_message_id: str | None = None,
+    ) -> None:
+        """Defer Discord reasoning delivery until the visible final reply lands."""
+        adapter = self.adapters.get(source.platform)
+        if not adapter or not reasoning_block:
+            return
+
+        async def _deliver() -> None:
+            try:
+                await self._send_reasoning_to_discord_thread(
+                    source,
+                    reasoning_block,
+                    anchor_message_id=anchor_message_id,
+                )
+            except Exception as exc:
+                logger.warning("reasoning thread: deferred delivery failed: %s", exc, exc_info=True)
+
+        if session_key and hasattr(adapter, "register_post_delivery_callback"):
+            try:
+                adapter.register_post_delivery_callback(
+                    session_key,
+                    _deliver,
+                    generation=run_generation,
+                )
+                return
+            except Exception as exc:
+                logger.debug("reasoning thread: post-delivery callback registration failed: %s", exc)
 
         await _deliver()
 
