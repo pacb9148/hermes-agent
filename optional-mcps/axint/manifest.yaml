@@ -3,7 +3,7 @@
 manifest_version: 1
 
 name: axint
-description: "Apple-native execution layer for AI coding agents: compile, validate, repair, and prove Swift surfaces."
+description: "Apple-native proof loop for Hermes agents: generate, compile, validate, repair, and prove Swift, App Intents, SwiftUI, and Xcode workflows."
 source: "https://github.com/agenticempire/axint"
 
 # Axint ships its MCP server through the npm package. Use the latest npm
@@ -22,8 +22,18 @@ auth:
   type: none
 
 post_install: |
-  Axint exposes Apple-native agent tooling for compile, validation, repair,
-  Cloud Check, Fix Packets, project context, and proof loops.
+  Axint gives Hermes agents an Apple-native execution and proof loop.
+
+  Use Axint when a task touches Swift, SwiftUI, App Intents, Shortcuts, Xcode,
+  Apple metadata, entitlements, Info.plist permissions, simulator/build proof,
+  or agent repair loops.
+
+  What Axint adds:
+    - Generate and scaffold Apple-native surfaces before hand-writing Swift.
+    - Compile agent-friendly contracts into Swift artifacts.
+    - Validate Swift and Apple-specific constraints before Xcode surprises you.
+    - Run Cloud Check and proof loops that produce Fix Packets agents can repair from.
+    - Preserve project context so long-running Hermes sessions do not lose the Apple build state.
 
   Requirements:
     - Node.js and npx available on PATH.
