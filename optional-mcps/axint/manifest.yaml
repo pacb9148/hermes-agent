@@ -1,0 +1,33 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+manifest_version: 1
+
+name: axint
+description: "Apple-native execution layer for AI coding agents: compile, validate, repair, and prove Swift surfaces."
+source: "https://github.com/agenticempire/axint"
+
+# Axint ships its MCP server through the npm package. Pin the package version
+# here so the catalog entry is reviewable and deterministic.
+transport:
+  type: stdio
+  command: npx
+  args:
+    - -y
+    - -p
+    - "@axint/compiler@0.4.29"
+    - axint-mcp
+  version: 0.4.29
+
+auth:
+  type: none
+
+post_install: |
+  Axint exposes Apple-native agent tooling for compile, validation, repair,
+  Cloud Check, Fix Packets, project context, and proof loops.
+
+  Requirements:
+    - Node.js and npx available on PATH.
+    - macOS/Xcode for Xcode build or simulator proof. Non-Mac hosts can still
+      use Axint's planning, compile, and static validation tools where supported.
+
+  After installation, start a new Hermes session so the Axint tools are loaded.
