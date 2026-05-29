@@ -242,6 +242,77 @@ class TestCmdUpdateBranchFallback:
             assert "API keys require manual entry" in captured.out
 
 
+class TestCmdUpdateSystemdRestartPrep:
+    def test_refreshes_installed_systemd_units_before_update_restart(self, monkeypatch):
+        """`hermes update` must refresh stale unit files before signaling the gateway.
+
+        Regression guard for #31048: the update process imports the *new* code
+        after `git pull`, but the installed systemd unit may still be the old
+        definition.  If we signal the running gateway before refreshing that
+        unit, exit-75 handoff semantics such as SuccessExitStatus=75 are not
+        present for the very restart that needs them.
+        """
+        from hermes_cli import main as hm
+
+        calls = []
+        monkeypatch.setattr(
+            "hermes_cli.gateway.supports_systemd_services",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.gateway._ensure_user_systemd_env",
+            lambda: calls.append(("ensure-env", None)),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.gateway.refresh_systemd_unit_if_needed",
+            lambda system=False: calls.append(("refresh", system)) or True,
+        )
+
+        hm._refresh_systemd_units_before_update_restart()
+
+        assert calls == [
+            ("ensure-env", None),
+            ("refresh", False),
+            ("refresh", True),
+        ]
+
+    def test_systemd_unit_refresh_is_best_effort_per_scope(self, monkeypatch):
+        """A permission error on the system unit must not skip the user unit.
+
+        Non-root users commonly have a user-scope gateway and no permission to
+        rewrite `/etc/systemd/system`.  The update path should use the user
+        refresh if it can, then swallow the system-scope failure and continue
+        to the restart attempt with an actionable debug log rather than making
+        the whole update fail.
+        """
+        from hermes_cli import main as hm
+
+        calls = []
+        monkeypatch.setattr(
+            "hermes_cli.gateway.supports_systemd_services",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.gateway._ensure_user_systemd_env",
+            lambda: None,
+        )
+
+        def fake_refresh(system=False):
+            calls.append(system)
+            if system:
+                raise PermissionError("no system unit access")
+            return True
+
+        monkeypatch.setattr(
+            "hermes_cli.gateway.refresh_systemd_unit_if_needed",
+            fake_refresh,
+        )
+
+        hm._refresh_systemd_units_before_update_restart()
+
+        assert calls == [False, True]
+
+
 class TestCmdUpdateProfileSkillSync:
     """cmd_update syncs bundled skills to all profiles, including the active one.
 
