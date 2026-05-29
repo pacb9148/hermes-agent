@@ -6,17 +6,17 @@ name: axint
 description: "Apple-native execution layer for AI coding agents: compile, validate, repair, and prove Swift surfaces."
 source: "https://github.com/agenticempire/axint"
 
-# Axint ships its MCP server through the npm package. Pin the package version
-# here so the catalog entry is reviewable and deterministic.
+# Axint ships its MCP server through the npm package. Use the latest npm
+# dist-tag so Hermes users get the current Axint MCP surface when they install
+# or restart the catalog entry.
 transport:
   type: stdio
   command: npx
   args:
     - -y
     - -p
-    - "@axint/compiler@0.4.29"
+    - "@axint/compiler@latest"
     - axint-mcp
-  version: 0.4.29
 
 auth:
   type: none
