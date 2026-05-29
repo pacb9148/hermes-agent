@@ -1,6 +1,8 @@
 """Regression tests for packaging metadata in pyproject.toml."""
 
+import json
 from pathlib import Path
+import re
 import tomllib
 
 
@@ -11,11 +13,56 @@ def _load_optional_dependencies():
     return project["optional-dependencies"]
 
 
-def _load_package_data():
+def _load_setuptools_config():
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with pyproject_path.open("rb") as handle:
         tool = tomllib.load(handle)["tool"]
-    return tool["setuptools"]["package-data"]
+    return tool["setuptools"]
+
+
+def _load_package_data():
+    return _load_setuptools_config()["package-data"]
+
+
+def test_mcp_registry_name_is_lowercase_and_matches_readme_marker():
+    """Official MCP server names should stay canonical and lowercase."""
+    root = Path(__file__).resolve().parents[1]
+    server_json = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    readme = (root / "README.md").read_text(encoding="utf-8")
+
+    assert server_json["name"] == "io.github.nousresearch/hermes-agent"
+    assert server_json["name"] == server_json["name"].lower()
+    assert re.search(r"<!--\s*mcp-name:\s*io\.github\.nousresearch/hermes-agent\s*-->", readme)
+
+
+def test_mcp_registry_manifest_matches_package_metadata():
+    """Registry installs should launch Hermes MCP server with the needed extra."""
+    root = Path(__file__).resolve().parents[1]
+    server_json = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    with (root / "pyproject.toml").open("rb") as handle:
+        project = tomllib.load(handle)["project"]
+
+    package = server_json["packages"][0]
+
+    assert server_json["version"] == project["version"]
+    assert package["identifier"] == f"{project['name']}[mcp]"
+    assert package["version"] == project["version"]
+    assert package["runtimeHint"] == "uvx"
+    assert package["transport"] == {"type": "stdio"}
+    assert package["packageArguments"] == [
+        {"type": "positional", "value": "mcp"},
+        {"type": "positional", "value": "serve"},
+    ]
+
+
+def test_pypi_distribution_name_cli_alias_dispatches_main_hermes_cli():
+    """Registry launchers may infer `hermes-agent` from the PyPI package name."""
+    root = Path(__file__).resolve().parents[1]
+    with (root / "pyproject.toml").open("rb") as handle:
+        scripts = tomllib.load(handle)["project"]["scripts"]
+
+    assert scripts["hermes"] == "hermes_cli.main:main"
+    assert scripts["hermes-agent"] == scripts["hermes"]
 
 
 def test_matrix_extra_not_in_all():
@@ -122,3 +169,15 @@ def test_dashboard_plugin_manifests_and_assets_are_packaged():
     assert "*/dashboard/manifest.json" in plugin_data
     assert "*/dashboard/dist/*" in plugin_data
     assert "*/dashboard/dist/**/*" in plugin_data
+
+
+def test_mcp_serve_module_is_packaged_for_registry_launch():
+    """The MCP registry entry launches `hermes mcp serve` from the PyPI wheel.
+
+    `hermes_cli.main` imports the top-level `mcp_serve` module for that
+    subcommand, so the module must be listed explicitly in setuptools'
+    `py-modules` list.
+    """
+    py_modules = _load_setuptools_config()["py-modules"]
+
+    assert "mcp_serve" in py_modules
