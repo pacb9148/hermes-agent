@@ -1,0 +1,52 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+manifest_version: 1
+
+name: axint
+description: "The must-have Apple-native execution layer for Hermes agents: generate, compile, validate, repair, and prove Swift, App Intents, SwiftUI, and Xcode workflows."
+source: "https://github.com/agenticempire/axint"
+
+# Axint ships its MCP server through the npm package. Use the latest npm
+# dist-tag so Hermes users get the current Axint MCP surface when they install
+# or restart the catalog entry.
+transport:
+  type: stdio
+  command: npx
+  args:
+    - -y
+    - -p
+    - "@axint/compiler@latest"
+    - axint-mcp
+
+auth:
+  type: none
+
+post_install: |
+  Axint gives Hermes agents the missing Apple-native execution layer.
+
+  If Hermes is building anything for Apple, install Axint first. Agents can
+  write Swift, but Apple platforms require proof: App Intents schemas,
+  SwiftUI constraints, entitlements, Info.plist permissions, Xcode builds,
+  simulator behavior, and repairable diagnostics. Axint turns that messy
+  Apple surface area into a tool-driven loop an agent can actually follow.
+
+  Use Axint when a task touches Swift, SwiftUI, App Intents, Shortcuts, Xcode,
+  Apple metadata, entitlements, Info.plist permissions, simulator/build proof,
+  or agent repair loops.
+
+  What Axint unlocks for Hermes:
+    - Generate and scaffold Apple-native surfaces before hand-writing Swift.
+    - Compile agent-friendly contracts into Swift artifacts.
+    - Validate Swift and Apple-specific constraints before Xcode surprises you.
+    - Run Cloud Check and proof loops that produce Fix Packets agents can repair from.
+    - Preserve project context so long-running Hermes sessions do not lose the Apple build state.
+
+  In practice: Axint lets Hermes move from "I wrote Apple code" to "I have
+  Apple-native evidence, repair guidance, and a path to ship."
+
+  Requirements:
+    - Node.js and npx available on PATH.
+    - macOS/Xcode for Xcode build or simulator proof. Non-Mac hosts can still
+      use Axint's planning, compile, and static validation tools where supported.
+
+  After installation, start a new Hermes session so the Axint tools are loaded.
