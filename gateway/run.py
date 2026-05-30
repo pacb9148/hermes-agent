@@ -7583,10 +7583,9 @@ class GatewayRunner:
                 event=event,
                 command="new",
                 title="/new",
-                detail=(
+                detail=t("gateway.confirm.detail_new",
                     "This starts a fresh session and discards the current "
-                    "conversation history."
-                ),
+                    "conversation history."),
                 execute=_do_reset,
             )
 
@@ -7661,7 +7660,7 @@ class GatewayRunner:
                 event=event,
                 command="undo",
                 title="/undo",
-                detail="This removes the last user/assistant exchange from history.",
+                detail=t("gateway.confirm.detail_undo", "This removes the last user/assistant exchange from history."),
                 execute=_do_undo,
             )
         
