@@ -4433,7 +4433,9 @@ class FeishuAdapter(BasePlatformAdapter):
 
         Returns a list because content with multiple tables may need multiple cards.
         """
-        # Check for tables first
+        # Check for tables first — Feishu post-type 'md' elements do not render
+        # markdown tables; sending table content as post causes blank messages.
+        # Use interactive card elements for native table rendering.
         if _TABLE_RE.search(content):
             elements = _build_card_elements(content)
             groups = _split_elements_by_table_limit(elements)
