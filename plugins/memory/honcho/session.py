@@ -962,6 +962,12 @@ class HonchoSessionManager:
                 context_kwargs["target"] = target
             if search_query is not None:
                 context_kwargs["search_query"] = search_query
+            # Cap the representation server-side so a large observation log
+            # doesn't get pulled in full and injected every turn. Honcho
+            # truncates relevance-ranked rather than blindly. None = uncapped.
+            rep_tokens = getattr(self._config, "representation_tokens", None) if self._config else None
+            if rep_tokens:
+                context_kwargs["tokens"] = rep_tokens
             ctx = peer.context(**context_kwargs) if context_kwargs else peer.context()
             representation = (
                 getattr(ctx, "representation", None)
@@ -974,8 +980,14 @@ class HonchoSessionManager:
 
         if not representation:
             try:
+                rep_tokens = getattr(self._config, "representation_tokens", None) if self._config else None
+                rep_kwargs: dict[str, Any] = {}
+                if target is not None:
+                    rep_kwargs["target"] = target
+                if rep_tokens:
+                    rep_kwargs["tokens"] = rep_tokens
                 representation = (
-                    peer.representation(target=target) if target is not None else peer.representation()
+                    peer.representation(**rep_kwargs) if rep_kwargs else peer.representation()
                 ) or ""
             except Exception as e:
                 logger.debug("Direct peer.representation() failed for '%s': %s", peer_id, e)
