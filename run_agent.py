@@ -37,6 +37,11 @@ import tempfile
 import time
 import threading
 from types import SimpleNamespace
+
+# Per-provider/model cooldown registry — shared across all agent instances.
+# Key: "provider:model"  Value: time.monotonic() when the provider is available again.
+_provider_cooldowns: dict = {}
+_provider_cooldowns_lock = threading.Lock()
 import urllib.request
 import uuid
 from typing import List, Dict, Any, Optional
@@ -2071,6 +2076,10 @@ class AIAgent:
         self.session_cache_read_tokens = 0
         self.session_cache_write_tokens = 0
         self.session_reasoning_tokens = 0
+        self.last_turn_input_tokens = 0
+        self.last_turn_output_tokens = 0
+        self.last_turn_cache_read_tokens = 0
+        self.last_turn_cache_write_tokens = 0
         self.session_api_calls = 0
         self.session_estimated_cost_usd = 0.0
         self.session_cost_status = "unknown"
@@ -2387,7 +2396,7 @@ class AIAgent:
         detail = (detail or exc.__class__.__name__).strip()
         if len(detail) > 220:
             detail = detail[:217].rstrip() + "..."
-        self._emit_warning(f"⚠ Auxiliary {task} failed: {detail}")
+        logger.warning("Auxiliary %s failed: %s", task, detail)
 
     def _current_main_runtime(self) -> Dict[str, str]:
         """Return the live main runtime for session-scoped auxiliary routing."""
@@ -6861,6 +6870,28 @@ class AIAgent:
             primary_provider = ((self._primary_runtime or {}).get("provider") or "").strip().lower()
             if (not fallback_already_active) or (primary_provider and current_provider == primary_provider):
                 self._rate_limited_until = time.monotonic() + 60
+            # Record cooldown for the current provider:model that is being abandoned.
+            # billing (free quota) → 30 min; rate_limit → 60 s (or longer if reset_at known).
+            _cur_model = (getattr(self, "model", "") or "").strip()
+            if current_provider and _cur_model:
+                _cd_key = f"{current_provider}:{_cur_model}"
+                if reason == FailoverReason.billing:
+                    _cd_secs = 1800.0  # 30 min default; overridden below if reset_at known
+                else:
+                    _cd_secs = 60.0
+                # Use actual reset time if known (e.g. Claude Code usage limit)
+                _last_err = getattr(self, "_last_api_error", None)
+                if _last_err is not None:
+                    _ec = self._extract_api_error_context(_last_err)
+                    _reset_at = _ec.get("reset_at")
+                    if _reset_at:
+                        try:
+                            _cd_secs = max(_cd_secs, float(_reset_at) - time.time())
+                        except (TypeError, ValueError):
+                            pass
+                with _provider_cooldowns_lock:
+                    _provider_cooldowns[_cd_key] = time.monotonic() + _cd_secs
+
         if self._fallback_index >= len(self._fallback_chain):
             return False
 
@@ -6869,7 +6900,20 @@ class AIAgent:
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
         if not fb_provider or not fb_model:
-            return self._try_activate_fallback()  # skip invalid, try next
+            return self._try_activate_fallback(reason)  # skip invalid, try next
+
+        # Skip this fallback if it is in cooldown
+        _fb_key = f"{fb_provider}:{fb_model}"
+        with _provider_cooldowns_lock:
+            _fb_cooldown_until = _provider_cooldowns.get(_fb_key, 0)
+        if _fb_cooldown_until > time.monotonic():
+            _fb_remaining = _fb_cooldown_until - time.monotonic()
+            _fb_mins = int(_fb_remaining // 60)
+            _fb_secs = int(_fb_remaining % 60)
+            _fb_until_str = f"{_fb_mins}m{_fb_secs:02d}s" if _fb_mins else f"{_fb_secs}s"
+            logger.info("Skipping cooldown fallback %s:%s (available in %s)", fb_provider, fb_model, _fb_until_str)
+            self._emit_status(f"⏭ {fb_model} — cooldown {_fb_until_str}, skipping")
+            return self._try_activate_fallback(reason)  # try next in chain
 
         # Use centralized router for client construction.
         # raw_codex=True because the main agent needs direct responses.stream()
@@ -7020,10 +7064,26 @@ class AIAgent:
                     provider=self.provider,
                 )
 
-            self._emit_status(
-                f"🔄 Primary model failed — switching to fallback: "
-                f"{fb_model} via {fb_provider}"
-            )
+            _reason_label = {
+                FailoverReason.rate_limit: "rate limit",
+                FailoverReason.billing: "quota",
+            }.get(reason, "error") if reason else "error"
+            # Append reset time if known (e.g. Claude usage limit with reset timestamp)
+            _reset_suffix = ""
+            _last_err = getattr(self, "_last_api_error", None)
+            if _last_err is not None and reason in (FailoverReason.rate_limit, FailoverReason.billing):
+                try:
+                    _ec = self._extract_api_error_context(_last_err)
+                    _reset_at = _ec.get("reset_at")
+                    if _reset_at:
+                        _reset_ts = float(_reset_at)
+                        if _reset_ts > time.time():
+                            from datetime import datetime
+                            _reset_dt = datetime.fromtimestamp(_reset_ts).strftime("%H:%M")
+                            _reset_suffix = f", до {_reset_dt}"
+                except Exception:
+                    pass
+            self._emit_status(f"🔄 {old_model.split('/')[-1]} → {fb_model.split('/')[-1]} ({_reason_label}{_reset_suffix})")
             logging.info(
                 "Fallback activated: %s → %s (%s)",
                 old_model, fb_model, fb_provider,
@@ -10496,6 +10556,11 @@ class AIAgent:
                         self.session_cache_read_tokens += canonical_usage.cache_read_tokens
                         self.session_cache_write_tokens += canonical_usage.cache_write_tokens
                         self.session_reasoning_tokens += canonical_usage.reasoning_tokens
+                        # Per-turn values for footer display (overwritten each API call)
+                        self.last_turn_input_tokens = canonical_usage.input_tokens
+                        self.last_turn_output_tokens = canonical_usage.output_tokens
+                        self.last_turn_cache_read_tokens = canonical_usage.cache_read_tokens
+                        self.last_turn_cache_write_tokens = canonical_usage.cache_write_tokens
 
                         # Log API call details for debugging/observability
                         _cache_pct = ""
@@ -11057,7 +11122,7 @@ class AIAgent:
                             self._credential_pool
                         )
                         if not pool_may_recover:
-                            self._emit_status("⚠️ Rate limited — switching to fallback provider...")
+                            self._last_api_error = api_error
                             if self._try_activate_fallback(reason=classified.reason):
                                 retry_count = 0
                                 compression_attempts = 0
@@ -11385,7 +11450,7 @@ class AIAgent:
                     if is_client_error:
                         # Try fallback before aborting — a different provider
                         # may not have the same issue (rate limit, auth, etc.)
-                        self._emit_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
+                        logger.info("Non-retryable error HTTP %s — trying fallback", status_code)
                         if self._try_activate_fallback():
                             retry_count = 0
                             compression_attempts = 0
@@ -11452,17 +11517,55 @@ class AIAgent:
                             retry_count = 0
                             continue
                         # Try fallback before giving up entirely
-                        self._emit_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-                        if self._try_activate_fallback():
+                        self._last_api_error = api_error
+                        if self._try_activate_fallback(reason=classified.reason if is_rate_limited else None):
                             retry_count = 0
                             compression_attempts = 0
                             primary_recovery_attempted = False
                             continue
                         _final_summary = self._summarize_api_error(api_error)
+                        # Compact error: strip verbose HTTP prefix, keep key info
+                        _short_err = re.sub(r"HTTP \d+ ?:? ?", "", _final_summary).strip()
+                        _short_err = re.sub(r"Rate limit exceeded:\s*", "", _short_err, flags=re.IGNORECASE).strip()
+                        _short_err = (_short_err[:120] + "…") if len(_short_err) > 120 else _short_err
                         if is_rate_limited:
-                            self._emit_status(f"❌ Rate limited after {max_retries} retries — {_final_summary}")
+                            _reset_label = ""
+                            _err_lower = _final_summary.lower()
+                            if "free-models-per-day" in _err_lower:
+                                # OpenRouter daily free quota — resets at midnight UTC
+                                from datetime import datetime, timezone, timedelta
+                                _now_utc = datetime.now(timezone.utc)
+                                _midnight_utc = (_now_utc + timedelta(days=1)).replace(
+                                    hour=0, minute=0, second=0, microsecond=0
+                                )
+                                _reset_label = f" до {_midnight_utc.astimezone().strftime('%H:%M')}"
+                                # Lock all fallbacks until midnight
+                                _midnight_mono = time.monotonic() + (_midnight_utc.timestamp() - time.time())
+                                with _provider_cooldowns_lock:
+                                    for _fb in getattr(self, "_fallback_chain", []):
+                                        _k = f"{(_fb.get('provider') or '').lower()}:{(_fb.get('model') or '').lower()}"
+                                        if _k:
+                                            _provider_cooldowns[_k] = max(
+                                                _provider_cooldowns.get(_k, 0), _midnight_mono
+                                            )
+                            else:
+                                # Time-based limit (e.g. Claude Code usage limit)
+                                _ec = self._extract_api_error_context(api_error)
+                                _reset_at = _ec.get("reset_at")
+                                if _reset_at:
+                                    try:
+                                        from datetime import datetime
+                                        _reset_dt = datetime.fromtimestamp(float(_reset_at))
+                                        _now = datetime.now()
+                                        if (_reset_dt - _now).days >= 1:
+                                            _reset_label = f" до {_reset_dt.strftime('%d.%m %H:%M')}"
+                                        else:
+                                            _reset_label = f" до {_reset_dt.strftime('%H:%M')}"
+                                    except Exception:
+                                        pass
+                            _final_response = f"❌ Всі моделі вичерпані{_reset_label}"
                         else:
-                            self._emit_status(f"❌ API failed after {max_retries} retries — {_final_summary}")
+                            _final_response = f"❌ {_short_err}"
                         self._vprint(f"{self.log_prefix}   💀 Final error: {_final_summary}", force=True)
 
                         # Detect SSE stream-drop pattern (e.g. "Network
@@ -11504,9 +11607,8 @@ class AIAgent:
                                 api_kwargs, reason="max_retries_exhausted", error=api_error,
                             )
                         self._persist_session(messages, conversation_history)
-                        _final_response = f"API call failed after {max_retries} retries: {_final_summary}"
                         if _is_stream_drop:
-                            _final_response += (
+                            _final_response = (_final_response or "") + (
                                 "\n\nThe provider's stream connection keeps "
                                 "dropping — this often happens when generating "
                                 "very large tool call responses (e.g. write_file "
@@ -11535,10 +11637,14 @@ class AIAgent:
                                 except (TypeError, ValueError):
                                     pass
                     wait_time = _retry_after if _retry_after else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
-                    if is_rate_limited:
-                        self._emit_status(f"⏱️ Rate limited. Waiting {wait_time:.1f}s (attempt {retry_count + 1}/{max_retries})...")
-                    else:
-                        self._emit_status(f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})...")
+                    logger.info(
+                        "Retry wait %.1fs (attempt %d/%d, rate_limited=%s)",
+                        wait_time, retry_count + 1, max_retries, is_rate_limited,
+                    )
+                    # Show one quiet status on first retry so the user knows bot is alive
+                    if retry_count == 1:
+                        _cur_short = (getattr(self, "model", "") or "").split("/")[-1]
+                        self._emit_status(f"⏳ {_cur_short} повільно відповідає, чекаю…")
                     logger.warning(
                         "Retrying API call in %ss (attempt %s/%s) %s error=%s",
                         wait_time,
