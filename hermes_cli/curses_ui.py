@@ -10,6 +10,83 @@ from typing import Callable, List, Optional, Set
 from hermes_cli.colors import Colors, color
 
 
+def _clamp_cursor(cursor: int, item_count: int) -> int:
+    """Clamp *cursor* to a valid item index for a list of *item_count*."""
+    if item_count <= 0:
+        return 0
+    return max(0, min(cursor, item_count - 1))
+
+
+def _scroll_window_for_cursor(
+    cursor: int,
+    scroll_offset: int,
+    visible_rows: int,
+    item_count: int,
+) -> tuple[int, int, int]:
+    """Return ``(cursor, offset, visible_rows)`` with cursor visible.
+
+    ``visible_rows`` is coerced to at least one row so callers running inside
+    very small terminals never produce negative offsets or empty ``range()``
+    windows that make navigation look frozen.
+    """
+    visible_rows = max(1, visible_rows)
+    if item_count <= 0:
+        return 0, 0, visible_rows
+
+    cursor = _clamp_cursor(cursor, item_count)
+    max_offset = max(0, item_count - visible_rows)
+    scroll_offset = max(0, min(scroll_offset, max_offset))
+
+    if cursor < scroll_offset:
+        scroll_offset = cursor
+    elif cursor >= scroll_offset + visible_rows:
+        scroll_offset = cursor - visible_rows + 1
+
+    scroll_offset = max(0, min(scroll_offset, max_offset))
+    return cursor, scroll_offset, visible_rows
+
+
+def _scroll_status_text(
+    cursor: int,
+    scroll_offset: int,
+    visible_rows: int,
+    item_count: int,
+) -> str:
+    """Return compact footer text describing list position and overflow."""
+    if item_count <= 0:
+        return ""
+
+    visible_rows = max(1, visible_rows)
+    cursor = _clamp_cursor(cursor, item_count)
+    parts: list[str] = []
+    if scroll_offset > 0:
+        parts.append("↑ more")
+    parts.append(f"{cursor + 1}/{item_count}")
+    if scroll_offset + visible_rows < item_count:
+        parts.append("↓ more")
+    return "  ".join(parts)
+
+
+def _draw_footer(stdscr, row: int, max_x: int, text: str, attr=0) -> None:
+    """Best-effort footer draw helper; curses errors are harmless here."""
+    if row < 0 or max_x <= 1 or not text:
+        return
+    try:
+        stdscr.addnstr(row, 0, text, max_x - 1, attr)
+    except Exception:
+        pass
+
+
+def _draw_too_small(stdscr, max_y: int, max_x: int, message: str) -> None:
+    """Tell the user a curses menu cannot render in the current viewport."""
+    if max_y <= 0 or max_x <= 1:
+        return
+    try:
+        stdscr.addnstr(max_y - 1, 0, message, max_x - 1)
+    except Exception:
+        pass
+
+
 def flush_stdin() -> None:
     """Flush any stray bytes from the stdin input buffer.
 
@@ -79,8 +156,7 @@ def curses_checklist(
                 stdscr.clear()
                 max_y, max_x = stdscr.getmaxyx()
 
-                # Reserve bottom row for status bar when status_fn provided
-                footer_rows = 1 if status_fn else 0
+                footer_rows = 1
 
                 # Header
                 try:
@@ -90,24 +166,32 @@ def curses_checklist(
                     stdscr.addnstr(0, 0, title, max_x - 1, hattr)
                     stdscr.addnstr(
                         1, 0,
-                        "  ↑↓ navigate  SPACE toggle  ENTER confirm  ESC cancel",
+                        "  ↑↓/j/k navigate  PgUp/PgDn page  HOME/END jump  SPACE toggle  ENTER confirm  ESC cancel",
                         max_x - 1, curses.A_DIM,
                     )
                 except curses.error:
                     pass
 
                 # Scrollable item list
-                visible_rows = max_y - 3 - footer_rows
-                if cursor < scroll_offset:
-                    scroll_offset = cursor
-                elif cursor >= scroll_offset + visible_rows:
-                    scroll_offset = cursor - visible_rows + 1
+                raw_visible_rows = max_y - 3 - footer_rows
+                if raw_visible_rows <= 0:
+                    _draw_too_small(stdscr, max_y, max_x, "Terminal too small; enlarge window or press q")
+                    stdscr.refresh()
+                    key = stdscr.getch()
+                    if key in {27, ord("q")}:
+                        result_holder[0] = cancel_returns
+                        return
+                    continue
+
+                cursor, scroll_offset, visible_rows = _scroll_window_for_cursor(
+                    cursor, scroll_offset, raw_visible_rows, len(items)
+                )
 
                 for draw_i, i in enumerate(
                     range(scroll_offset, min(len(items), scroll_offset + visible_rows))
                 ):
                     y = draw_i + 3
-                    if y >= max_y - 1 - footer_rows:
+                    if y >= max_y - footer_rows:
                         break
                     check = "✓" if i in chosen else " "
                     arrow = "→" if i == cursor else " "
@@ -122,28 +206,35 @@ def curses_checklist(
                     except curses.error:
                         pass
 
-                # Status bar (bottom row, right-aligned)
+                footer_text = _scroll_status_text(cursor, scroll_offset, visible_rows, len(items))
                 if status_fn:
                     try:
-                        status_text = status_fn(chosen)
-                        if status_text:
-                            # Right-align on the bottom row
-                            sx = max(0, max_x - len(status_text) - 1)
-                            sattr = curses.A_DIM
-                            if curses.has_colors():
-                                sattr |= curses.color_pair(3)
-                            stdscr.addnstr(max_y - 1, sx, status_text, max_x - sx - 1, sattr)
-                    except curses.error:
-                        pass
+                        custom_status = status_fn(chosen)
+                    except Exception:
+                        custom_status = ""
+                    if custom_status:
+                        footer_text = f"{custom_status}   {footer_text}" if footer_text else custom_status
+                sattr = curses.A_DIM
+                if curses.has_colors():
+                    sattr |= curses.color_pair(3)
+                _draw_footer(stdscr, max_y - 1, max_x, footer_text, sattr)
 
                 stdscr.refresh()
                 key = stdscr.getch()
 
-                if key in {curses.KEY_UP, ord("k")}:
+                if key in {curses.KEY_UP, ord("k")} and items:
                     cursor = (cursor - 1) % len(items)
-                elif key in {curses.KEY_DOWN, ord("j")}:
+                elif key in {curses.KEY_DOWN, ord("j")} and items:
                     cursor = (cursor + 1) % len(items)
-                elif key == ord(" "):
+                elif key in {curses.KEY_NPAGE, ord("f")} and items:
+                    cursor = min(len(items) - 1, cursor + visible_rows)
+                elif key in {curses.KEY_PPAGE, ord("b")} and items:
+                    cursor = max(0, cursor - visible_rows)
+                elif key == curses.KEY_HOME and items:
+                    cursor = 0
+                elif key == curses.KEY_END and items:
+                    cursor = len(items) - 1
+                elif key == ord(" ") and items:
                     chosen.symmetric_difference_update({cursor})
                 elif key in {curses.KEY_ENTER, 10, 13}:
                     result_holder[0] = set(chosen)
@@ -228,7 +319,7 @@ def curses_radiolist(
 
                     stdscr.addnstr(
                         row, 0,
-                        "  \u2191\u2193 navigate  ENTER/SPACE select  ESC cancel",
+                        "  ↑↓/j/k navigate  PgUp/PgDn page  HOME/END jump  ENTER/SPACE select  ESC cancel",
                         max_x - 1, curses.A_DIM,
                     )
                     row += 1
@@ -237,17 +328,26 @@ def curses_radiolist(
 
                 # Scrollable item list
                 items_start = row + 1
-                visible_rows = max_y - items_start - 1
-                if cursor < scroll_offset:
-                    scroll_offset = cursor
-                elif cursor >= scroll_offset + visible_rows:
-                    scroll_offset = cursor - visible_rows + 1
+                footer_rows = 1
+                raw_visible_rows = max_y - items_start - footer_rows
+                if raw_visible_rows <= 0:
+                    _draw_too_small(stdscr, max_y, max_x, "Terminal too small; enlarge window or press q")
+                    stdscr.refresh()
+                    key = stdscr.getch()
+                    if key in {27, ord("q")}:
+                        result_holder[0] = cancel_returns
+                        return
+                    continue
+
+                cursor, scroll_offset, visible_rows = _scroll_window_for_cursor(
+                    cursor, scroll_offset, raw_visible_rows, len(items)
+                )
 
                 for draw_i, i in enumerate(
                     range(scroll_offset, min(len(items), scroll_offset + visible_rows))
                 ):
                     y = draw_i + items_start
-                    if y >= max_y - 1:
+                    if y >= max_y - footer_rows:
                         break
                     radio = "\u25cf" if i == selected else "\u25cb"
                     arrow = "\u2192" if i == cursor else " "
@@ -262,13 +362,29 @@ def curses_radiolist(
                     except curses.error:
                         pass
 
+                _draw_footer(
+                    stdscr,
+                    max_y - 1,
+                    max_x,
+                    _scroll_status_text(cursor, scroll_offset, visible_rows, len(items)),
+                    curses.A_DIM,
+                )
+
                 stdscr.refresh()
                 key = stdscr.getch()
 
-                if key in {curses.KEY_UP, ord("k")}:
+                if key in {curses.KEY_UP, ord("k")} and items:
                     cursor = (cursor - 1) % len(items)
-                elif key in {curses.KEY_DOWN, ord("j")}:
+                elif key in {curses.KEY_DOWN, ord("j")} and items:
                     cursor = (cursor + 1) % len(items)
+                elif key in {curses.KEY_NPAGE, ord("f")} and items:
+                    cursor = min(len(items) - 1, cursor + visible_rows)
+                elif key in {curses.KEY_PPAGE, ord("b")} and items:
+                    cursor = max(0, cursor - visible_rows)
+                elif key == curses.KEY_HOME and items:
+                    cursor = 0
+                elif key == curses.KEY_END and items:
+                    cursor = len(items) - 1
                 elif key in {ord(" "), curses.KEY_ENTER, 10, 13}:
                     result_holder[0] = cursor
                     return
@@ -355,23 +471,32 @@ def curses_single_select(
                     stdscr.addnstr(0, 0, title, max_x - 1, hattr)
                     stdscr.addnstr(
                         1, 0,
-                        "  ↑↓ navigate  ENTER confirm  ESC/q cancel",
+                        "  ↑↓/j/k navigate  PgUp/PgDn page  HOME/END jump  ENTER confirm  ESC/q cancel",
                         max_x - 1, curses.A_DIM,
                     )
                 except curses.error:
                     pass
 
-                visible_rows = max_y - 3
-                if cursor < scroll_offset:
-                    scroll_offset = cursor
-                elif cursor >= scroll_offset + visible_rows:
-                    scroll_offset = cursor - visible_rows + 1
+                footer_rows = 1
+                raw_visible_rows = max_y - 3 - footer_rows
+                if raw_visible_rows <= 0:
+                    _draw_too_small(stdscr, max_y, max_x, "Terminal too small; enlarge window or press q")
+                    stdscr.refresh()
+                    key = stdscr.getch()
+                    if key in {27, ord("q")}:
+                        result_holder[0] = None
+                        return
+                    continue
+
+                cursor, scroll_offset, visible_rows = _scroll_window_for_cursor(
+                    cursor, scroll_offset, raw_visible_rows, len(all_items)
+                )
 
                 for draw_i, i in enumerate(
                     range(scroll_offset, min(len(all_items), scroll_offset + visible_rows))
                 ):
                     y = draw_i + 3
-                    if y >= max_y - 1:
+                    if y >= max_y - footer_rows:
                         break
                     arrow = "→" if i == cursor else " "
                     line = f" {arrow} {all_items[i]}"
@@ -385,13 +510,29 @@ def curses_single_select(
                     except curses.error:
                         pass
 
+                _draw_footer(
+                    stdscr,
+                    max_y - 1,
+                    max_x,
+                    _scroll_status_text(cursor, scroll_offset, visible_rows, len(all_items)),
+                    curses.A_DIM,
+                )
+
                 stdscr.refresh()
                 key = stdscr.getch()
 
-                if key in {curses.KEY_UP, ord("k")}:
+                if key in {curses.KEY_UP, ord("k")} and all_items:
                     cursor = (cursor - 1) % len(all_items)
-                elif key in {curses.KEY_DOWN, ord("j")}:
+                elif key in {curses.KEY_DOWN, ord("j")} and all_items:
                     cursor = (cursor + 1) % len(all_items)
+                elif key in {curses.KEY_NPAGE, ord("f")} and all_items:
+                    cursor = min(len(all_items) - 1, cursor + visible_rows)
+                elif key in {curses.KEY_PPAGE, ord("b")} and all_items:
+                    cursor = max(0, cursor - visible_rows)
+                elif key == curses.KEY_HOME and all_items:
+                    cursor = 0
+                elif key == curses.KEY_END and all_items:
+                    cursor = len(all_items) - 1
                 elif key in {curses.KEY_ENTER, 10, 13}:
                     result_holder[0] = cursor
                     return
