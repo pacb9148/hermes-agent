@@ -1,0 +1,17 @@
+{
+  "name": "@hermes-agent/photon-adapter-module",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Private Spectrum SDK worker for the Hermes Agent Photon adapter.",
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "dependencies": {
+    "spectrum-ts": "1.17.1"
+  }
+}
