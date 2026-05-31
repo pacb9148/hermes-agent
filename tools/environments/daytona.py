@@ -10,6 +10,7 @@ import math
 import os
 import shlex
 import threading
+import uuid
 from pathlib import Path
 
 from tools.environments.base import (
@@ -84,7 +85,16 @@ class DaytonaEnvironment(BaseEnvironment):
         resources = Resources(cpu=cpu, memory=memory_gib, disk=disk_gib)
 
         labels = {"hermes_task_id": task_id}
-        sandbox_name = f"hermes-{task_id}"
+        # task_id collapses to "default" for subagents sharing a parent's
+        # container; Daytona requires globally-unique names so concurrent
+        # non-persistent processes need a uuid suffix to avoid
+        # DaytonaConflictError. Persistent sandboxes keep the deterministic
+        # `hermes-<task_id>` name so name-based `get()` resume continues to
+        # work; concurrent persistent starts converge on the same sandbox.
+        if self._persistent:
+            sandbox_name = f"hermes-{task_id}"
+        else:
+            sandbox_name = f"hermes-{task_id}-{uuid.uuid4().hex[:12]}"
 
         if self._persistent:
             try:

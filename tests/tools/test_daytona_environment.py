@@ -172,8 +172,9 @@ class TestPersistence:
             task_id="mytask",
         )
         env._mock_client.create.assert_called_once()
-        # Verify the name and labels were passed to CreateSandboxFromImageParams
-        # by checking get() was called with the right sandbox name
+        # Persistent sandboxes keep deterministic names so name-based
+        # `get()` resume works on the next start. Verify both the name-based
+        # lookup and the label-based legacy fallback use the logical id.
         env._mock_client.get.assert_called_with("hermes-mytask")
         env._mock_client.list.assert_called_with(
             labels={"hermes_task_id": "mytask"}, limit=1)
@@ -183,6 +184,85 @@ class TestPersistence:
         env._mock_client.get.assert_not_called()
         env._mock_client.list.assert_not_called()
         env._mock_client.create.assert_called_once()
+
+
+class _ParamsCapture:
+    """Records constructor kwargs so tests can verify what was passed to
+    ``CreateSandboxFromImageParams`` (a MagicMock won't expose the ``name``
+    kwarg as a real attribute -- ``name`` is a reserved constructor arg)."""
+
+    instances: list["_ParamsCapture"] = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        _ParamsCapture.instances.append(self)
+
+
+class TestSandboxNameUniqueness:
+    """Regression guard for #28299.
+
+    ``tools.terminal_tool._resolve_container_task_id`` collapses subagent
+    task ids back to ``"default"`` so subagents share their parent's
+    container. Two concurrent gateway / Kanban workers therefore both hit
+    the Daytona backend with ``task_id="default"``; Daytona requires
+    globally-unique sandbox names, so the second ``create`` previously
+    failed with ``DaytonaConflictError: Sandbox with name hermes-default
+    already exists``.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _capture_params(self, daytona_sdk, monkeypatch):
+        _ParamsCapture.instances.clear()
+        monkeypatch.setattr(
+            daytona_sdk, "CreateSandboxFromImageParams", _ParamsCapture
+        )
+        yield
+        _ParamsCapture.instances.clear()
+
+    def test_default_task_id_gets_unique_sandbox_names(self, make_env):
+        make_env(persistent=False, task_id="default")
+        make_env(persistent=False, task_id="default")
+
+        name_a = _ParamsCapture.instances[-2].kwargs["name"]
+        name_b = _ParamsCapture.instances[-1].kwargs["name"]
+
+        assert name_a.startswith("hermes-default-")
+        assert name_b.startswith("hermes-default-")
+        assert name_a != name_b
+
+    def test_named_task_id_also_gets_unique_suffix(self, make_env):
+        # Even for explicit task ids, two concurrent instances must not
+        # collide on the Daytona side. Logical identity stays on the label.
+        make_env(persistent=False, task_id="mytask")
+        make_env(persistent=False, task_id="mytask")
+
+        name_a = _ParamsCapture.instances[-2].kwargs["name"]
+        name_b = _ParamsCapture.instances[-1].kwargs["name"]
+
+        assert name_a.startswith("hermes-mytask-")
+        assert name_b.startswith("hermes-mytask-")
+        assert name_a != name_b
+
+    def test_create_passes_hermes_task_id_label(self, make_env):
+        make_env(persistent=False, task_id="mytask")
+        kwargs = _ParamsCapture.instances[-1].kwargs
+        assert kwargs["labels"] == {"hermes_task_id": "mytask"}
+        # And the name still carries the logical task id (Daytona ops still
+        # need a recognizable prefix even though uniqueness is on the suffix).
+        assert kwargs["name"].startswith("hermes-mytask-")
+
+    def test_persistent_keeps_deterministic_name(self, make_env, daytona_sdk):
+        # Persistent sandboxes must NOT get a uuid suffix or the name-based
+        # `get()` resume path is broken on every restart. Concurrent
+        # persistent starts on the same task_id intentionally converge.
+        make_env(
+            get_side_effect=daytona_sdk.DaytonaError("not found"),
+            persistent=True,
+            task_id="mytask",
+        )
+        kwargs = _ParamsCapture.instances[-1].kwargs
+        assert kwargs["name"] == "hermes-mytask"
+        assert kwargs["labels"] == {"hermes_task_id": "mytask"}
 
 
 # ---------------------------------------------------------------------------
