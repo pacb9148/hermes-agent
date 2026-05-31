@@ -133,6 +133,22 @@ def _parse_context_tokens(host_val, root_val) -> int | None:
     return None
 
 
+def _parse_representation_tokens(host_val, root_val, default: int) -> int | None:
+    """Parse representationTokens: host wins, then root, then the bounded default.
+
+    An explicit 0 (or negative) means uncapped (returns None), matching the
+    escape hatch documented on the config field.
+    """
+    for val in (host_val, root_val):
+        if val is not None:
+            try:
+                parsed = int(val)
+            except (ValueError, TypeError):
+                continue
+            return None if parsed <= 0 else parsed
+    return default
+
+
 def _parse_int_config(host_val, root_val, default: int) -> int:
     """Parse an integer config: host wins, then root, then default."""
     for val in (host_val, root_val):
@@ -323,6 +339,13 @@ class HonchoClientConfig:
     write_frequency: str | int = "async"
     # Prefetch budget (None = no cap; set to an integer to bound auto-injected context)
     context_tokens: int | None = None
+    # Per-section cap on the auto-injected peer *representation* (the raw
+    # observation log, which grows unbounded at scale). Passed to the Honcho
+    # SDK's peer.context(tokens=...) so truncation is server-side and
+    # relevance-ranked, not a blind client char-slice. Defaults to a bounded
+    # value so fresh/at-scale installs don't inject a multi-hundred-KB
+    # representation every turn. Set to 0 to disable the cap (uncapped).
+    representation_tokens: int | None = 1500
     # Dialectic (peer.chat) settings
     # reasoning_level: "minimal" | "low" | "medium" | "high" | "max"
     dialectic_reasoning_level: str = "low"
@@ -538,6 +561,11 @@ class HonchoClientConfig:
             context_tokens=_parse_context_tokens(
                 host_block.get("contextTokens"),
                 raw.get("contextTokens"),
+            ),
+            representation_tokens=_parse_representation_tokens(
+                host_block.get("representationTokens"),
+                raw.get("representationTokens"),
+                default=cls.__dataclass_fields__["representation_tokens"].default,
             ),
             dialectic_reasoning_level=(
                 host_block.get("dialecticReasoningLevel")
